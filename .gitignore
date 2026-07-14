@@ -1,0 +1,11 @@
+# Dependencias (NUNCA se suben)
+node_modules/
+
+# Archivos de entorno local/secretos (si los usas)
+.env
+.env.local
+
+# Carpetas de producción que se generan solas (ej. de React o Next.js)
+dist/
+build/
+.next/
