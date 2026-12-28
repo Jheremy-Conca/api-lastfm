@@ -28,6 +28,11 @@ const ARTWORK_CACHE_TTL = 1000 * 60 * 60 * 24 // 24h, una carátula no cambia
 
 // Cache de la respuesta completa: evita golpear ListenBrainz en cada poll del front
 let lastTrackCache = { data: null, cachedAt: 0 }
+
+// Última canción vista. ListenBrainz solo recibe de Spotify cada pocos minutos,
+// así que entre una lectura y otra puede no haber nada "sonando ahora": en ese
+// hueco se muestra la última canción conocida en lugar de dejar la tarjeta vacía.
+let lastKnownTrack = null
 const RESPONSE_CACHE_TTL = 1000 * 15 // 15 segundos
 
 // Busca una carátula en alta resolución en iTunes
@@ -106,6 +111,11 @@ app.get('/api/last-track', async (req, res) => {
     if (!listen) listen = (await getListens('listens?count=1'))[0]
 
     if (!listen) {
+      if (lastKnownTrack) {
+        const data = { ...lastKnownTrack, isNowPlaying: false }
+        lastTrackCache = { data, cachedAt: Date.now() }
+        return res.json(data)
+      }
       lastTrackCache = { data: 'EMPTY', cachedAt: Date.now() }
       return res.status(204).send()
     }
@@ -129,9 +139,16 @@ app.get('/api/last-track', async (req, res) => {
     }
 
     lastTrackCache = { data: trackData, cachedAt: Date.now() }
+    lastKnownTrack = {
+      ...trackData,
+      // Si sonaba ahora, se guarda la hora en que se vio por última vez
+      playedAt: trackData.playedAt || new Date().toISOString(),
+    }
     res.json(trackData)
   } catch (error) {
     console.error('❌ Error al obtener la canción desde ListenBrainz:', error.message)
+    // Si ListenBrainz falla un momento, se sigue mostrando la última canción conocida
+    if (lastKnownTrack) return res.json({ ...lastKnownTrack, isNowPlaying: false })
     const status = error.status === 404 ? 404 : 502
     res.status(status).json({ error: 'No se pudo consultar ListenBrainz.' })
   }
