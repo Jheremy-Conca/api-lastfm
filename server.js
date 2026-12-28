@@ -35,17 +35,43 @@ let lastTrackCache = { data: null, cachedAt: 0 }
 let lastKnownTrack = null
 const RESPONSE_CACHE_TTL = 1000 * 15 // 15 segundos
 
-// Busca una carátula en alta resolución en iTunes
+// Quita comillas tipográficas y etiquetas como "- Radio Mix" o "(feat. X)" para buscar mejor
+const cleanTerm = (text) =>
+  text
+    .replace(/[’‘]/g, "'")
+    .replace(/\s+-\s+.*$/, '')
+    .replace(/\s*[([](feat|ft|with)\.?[^)\]]*[)\]]/gi, '')
+    .trim()
+
+// Respaldo: Deezer también da carátulas grandes sin clave
+const getDeezerArtwork = async (artist, trackName) => {
+  try {
+    const q = encodeURIComponent(`artist:"${cleanTerm(artist)}" track:"${cleanTerm(trackName)}"`)
+    const res = await fetch(`https://api.deezer.com/search?q=${q}&limit=1`)
+    if (!res.ok) return null
+    const data = await res.json()
+    return data?.data?.[0]?.album?.cover_xl || null
+  } catch (error) {
+    console.error('⚠️ No se pudo obtener carátula de Deezer:', error.message)
+    return null
+  }
+}
+
+// Busca una carátula en alta resolución: primero iTunes, si no hay, Deezer
 const getHighResArtwork = async (artist, trackName) => {
   const cacheKey = `${artist}|${trackName}`.toLowerCase()
   const cached = artworkCache.get(cacheKey)
+  if (cached && Date.now() - cached.cachedAt < ARTWORK_CACHE_TTL) return cached.url
 
-  if (cached && Date.now() - cached.cachedAt < ARTWORK_CACHE_TTL) {
-    return cached.url
-  }
+  const url =
+    (await getItunesArtwork(artist, trackName)) || (await getDeezerArtwork(artist, trackName))
+  if (url) artworkCache.set(cacheKey, { url, cachedAt: Date.now() })
+  return url
+}
 
+const getItunesArtwork = async (artist, trackName) => {
   try {
-    const term = encodeURIComponent(`${artist} ${trackName}`)
+    const term = encodeURIComponent(`${cleanTerm(artist)} ${cleanTerm(trackName)}`)
     const url = `https://itunes.apple.com/search?term=${term}&entity=song&limit=1`
     const res = await fetch(url)
     if (!res.ok) return null
@@ -55,9 +81,7 @@ const getHighResArtwork = async (artist, trackName) => {
     if (!result?.artworkUrl100) return null
 
     // iTunes permite pedir resoluciones más grandes reemplazando el tamaño en la URL
-    const hiRes = result.artworkUrl100.replace('100x100bb', '600x600bb')
-    artworkCache.set(cacheKey, { url: hiRes, cachedAt: Date.now() })
-    return hiRes
+    return result.artworkUrl100.replace('100x100bb', '600x600bb')
   } catch (error) {
     console.error('⚠️ No se pudo obtener carátula de iTunes:', error)
     return null
