@@ -13,5 +13,5 @@
     "node-fetch": "^3.3.2",
     "open": "^8.4.2"
   },
-  "description": "API de la tarjeta de música del portafolio: última canción escuchada desde ListenBrainz"
+  "description": "API de la tarjeta de música del portafolio: canción actual desde Spotify, con ListenBrainz como respaldo"
 }

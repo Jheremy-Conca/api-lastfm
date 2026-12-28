@@ -2,6 +2,7 @@ import express from 'express'
 import fetch from 'node-fetch'
 import cors from 'cors'
 import dotenv from 'dotenv'
+import crypto from 'node:crypto'
 
 dotenv.config()
 const app = express()
@@ -13,8 +14,21 @@ const LISTENBRAINZ_USERNAME = process.env.LISTENBRAINZ_USERNAME
 const LISTENBRAINZ_TOKEN = process.env.LISTENBRAINZ_TOKEN
 const LB_API = process.env.LISTENBRAINZ_API_URL || 'https://api.listenbrainz.org/1'
 
-if (!LISTENBRAINZ_USERNAME) {
-  console.error('❌ Falta LISTENBRAINZ_USERNAME en el .env')
+// Spotify (opcional): con estas tres variables la tarjeta sabe al instante qué suena,
+// aunque Discord esté cerrado. Sin ellas se usa solo ListenBrainz.
+const SPOTIFY_CLIENT_ID = process.env.SPOTIFY_CLIENT_ID
+const SPOTIFY_CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET
+let spotifyRefreshToken = process.env.SPOTIFY_REFRESH_TOKEN
+const SPOTIFY_REDIRECT_URI =
+  process.env.SPOTIFY_REDIRECT_URI || 'https://api-lastfm.onrender.com/spotify/callback'
+const SPOTIFY_API = process.env.SPOTIFY_API_URL || 'https://api.spotify.com/v1'
+const SPOTIFY_ACCOUNTS = process.env.SPOTIFY_ACCOUNTS_URL || 'https://accounts.spotify.com'
+const SPOTIFY_SCOPES = 'user-read-currently-playing user-read-recently-played'
+const spotifyReady = () =>
+  Boolean(SPOTIFY_CLIENT_ID && SPOTIFY_CLIENT_SECRET && spotifyRefreshToken)
+
+if (!LISTENBRAINZ_USERNAME && !spotifyReady()) {
+  console.error('❌ Falta LISTENBRAINZ_USERNAME (o las variables SPOTIFY_*) en el .env')
   process.exit(1)
 }
 
@@ -33,7 +47,9 @@ let lastTrackCache = { data: null, cachedAt: 0 }
 // así que entre una lectura y otra puede no haber nada "sonando ahora": en ese
 // hueco se muestra la última canción conocida en lugar de dejar la tarjeta vacía.
 let lastKnownTrack = null
-const RESPONSE_CACHE_TTL = 1000 * 15 // 15 segundos
+// Corto para que la tarjeta se entere rápido de un cambio de canción; igual se comparte
+// entre todos los visitantes, así que Spotify/ListenBrainz reciben como mucho 1 consulta cada 5 s
+const RESPONSE_CACHE_TTL = 1000 * 5
 
 // Quita comillas tipográficas y etiquetas como "- Radio Mix" o "(feat. X)" para buscar mejor
 const cleanTerm = (text) =>
@@ -121,11 +137,154 @@ const getListens = async (path) => {
   return data?.payload?.listens ?? []
 }
 
+// ---------- Spotify ----------
+
+const spotifyBasicAuth = () =>
+  'Basic ' + Buffer.from(`${SPOTIFY_CLIENT_ID}:${SPOTIFY_CLIENT_SECRET}`).toString('base64')
+
+const spotifyTokenRequest = async (params) => {
+  const res = await fetch(`${SPOTIFY_ACCOUNTS}/api/token`, {
+    method: 'POST',
+    headers: {
+      Authorization: spotifyBasicAuth(),
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams(params),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(`Spotify token ${res.status}: ${data.error_description || data.error || ''}`)
+  }
+  return data
+}
+
+// El access token dura 1 hora: se guarda y se renueva un minuto antes de que venza
+let spotifyAccess = { token: null, expiresAt: 0 }
+const getSpotifyAccessToken = async () => {
+  if (spotifyAccess.token && Date.now() < spotifyAccess.expiresAt - 60_000) {
+    return spotifyAccess.token
+  }
+  const data = await spotifyTokenRequest({
+    grant_type: 'refresh_token',
+    refresh_token: spotifyRefreshToken,
+  })
+  // A veces Spotify entrega un refresh token nuevo: se usa desde ahora
+  if (data.refresh_token) spotifyRefreshToken = data.refresh_token
+  spotifyAccess = { token: data.access_token, expiresAt: Date.now() + data.expires_in * 1000 }
+  return spotifyAccess.token
+}
+
+const spotifyGet = async (path) => {
+  const token = await getSpotifyAccessToken()
+  const res = await fetch(`${SPOTIFY_API}${path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  if (res.status === 204) return null
+  if (!res.ok) throw new Error(`Spotify ${path} respondió ${res.status}`)
+  return res.json()
+}
+
+const fromSpotifyTrack = (item, isNowPlaying, playedAt) => ({
+  name: item.name,
+  artist: (item.artists || []).map((a) => a.name).join(', '),
+  album: item.album?.name || null,
+  image: item.album?.images?.[0]?.url || null,
+  url: item.external_urls?.spotify || null,
+  isNowPlaying,
+  playedAt,
+})
+
+// Lo que suena ahora; si no hay nada (o es un podcast/anuncio), la última canción escuchada
+const getSpotifyTrack = async () => {
+  const current = await spotifyGet('/me/player/currently-playing')
+  if (current?.item && current.currently_playing_type === 'track') {
+    // En pausa, "timestamp" es cuándo cambió la reproducción por última vez
+    const playedAt = current.is_playing ? new Date() : new Date(current.timestamp || Date.now())
+    return fromSpotifyTrack(current.item, Boolean(current.is_playing), playedAt.toISOString())
+  }
+  const recent = await spotifyGet('/me/player/recently-played?limit=1')
+  const last = recent?.items?.[0]
+  return last ? fromSpotifyTrack(last.track, false, last.played_at) : null
+}
+
+// Configuración única: /spotify/login lleva a autorizar la cuenta y /spotify/callback
+// muestra el refresh token para guardarlo en Render. Cuando ya está guardado, se apagan.
+const pendingStates = new Set()
+
+app.get('/spotify/login', (req, res) => {
+  if (!SPOTIFY_CLIENT_ID || !SPOTIFY_CLIENT_SECRET) {
+    return res.status(503).send('Faltan SPOTIFY_CLIENT_ID y SPOTIFY_CLIENT_SECRET en Render.')
+  }
+  if (process.env.SPOTIFY_REFRESH_TOKEN) {
+    return res.status(404).send('Spotify ya está configurado.')
+  }
+  const state = crypto.randomUUID()
+  pendingStates.add(state)
+  const params = new URLSearchParams({
+    client_id: SPOTIFY_CLIENT_ID,
+    response_type: 'code',
+    redirect_uri: SPOTIFY_REDIRECT_URI,
+    scope: SPOTIFY_SCOPES,
+    state,
+  })
+  res.redirect(`${SPOTIFY_ACCOUNTS}/authorize?${params}`)
+})
+
+app.get('/spotify/callback', async (req, res) => {
+  if (process.env.SPOTIFY_REFRESH_TOKEN) {
+    return res.status(404).send('Spotify ya está configurado.')
+  }
+  const { code, state, error } = req.query
+  if (error) return res.status(400).send(`Spotify canceló la autorización: ${error}`)
+  if (!code || !pendingStates.has(state)) {
+    return res.status(400).send('Enlace vencido. Vuelve a abrir /spotify/login.')
+  }
+  pendingStates.delete(state)
+  try {
+    const data = await spotifyTokenRequest({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: SPOTIFY_REDIRECT_URI,
+    })
+    res.set('Cache-Control', 'no-store').send(`<!doctype html><meta charset="utf-8">
+<title>Spotify conectado</title>
+<body style="font-family:system-ui;max-width:720px;margin:40px auto;padding:0 16px">
+<h1>✅ Spotify conectado</h1>
+<p>Copia este valor y guárdalo en Render como <b>SPOTIFY_REFRESH_TOKEN</b>
+(Environment → Add Environment Variable). No lo compartas con nadie.</p>
+<textarea readonly rows="4" style="width:100%;font-family:monospace" onclick="this.select()">${data.refresh_token}</textarea>
+</body>`)
+  } catch (err) {
+    console.error('❌ Error al conectar Spotify:', err.message)
+    res.status(502).send('No se pudo conectar con Spotify. Vuelve a intentarlo desde /spotify/login.')
+  }
+})
+
+// ---------- Canción para la tarjeta ----------
+
 app.get('/api/last-track', async (req, res) => {
   // Si tenemos una respuesta reciente en cache, la devolvemos directo sin llamar a las APIs
   if (lastTrackCache.data && Date.now() - lastTrackCache.cachedAt < RESPONSE_CACHE_TTL) {
     if (lastTrackCache.data === 'EMPTY') return res.status(204).send()
     return res.json(lastTrackCache.data)
+  }
+
+  // Con Spotify configurado se consulta primero (es al instante); si falla, ListenBrainz
+  if (spotifyReady()) {
+    try {
+      const track = await getSpotifyTrack()
+      if (track) {
+        lastTrackCache = { data: track, cachedAt: Date.now() }
+        lastKnownTrack = { ...track, isNowPlaying: false }
+        return res.json(track)
+      }
+    } catch (error) {
+      console.error('⚠️ Spotify falló, se usa ListenBrainz:', error.message)
+    }
+  }
+  if (!LISTENBRAINZ_USERNAME) {
+    if (lastKnownTrack) return res.json(lastKnownTrack)
+    return res.status(502).json({ error: 'No se pudo consultar Spotify.' })
   }
 
   try {
